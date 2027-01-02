@@ -9,6 +9,7 @@
 //! Every sentence a rule here can say is listed in [`crate::WORDINGS`], so interfaces can say it in
 //! their own language; a test in this crate keeps that list complete.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
@@ -321,14 +322,40 @@ impl Walker<'_> {
         }
     }
 
-    /// An indirect kid, read unless it has been read before.
-    fn reference<V: Visitor>(&mut self, r: ObjRef, depth: usize, page: Option<usize>, v: &mut V) {
-        if !self.seen.insert(r) {
+    /// An indirect kid: follows reference chains, walks indirect arrays, marks indirect MCIDs and
+    /// opens indirect dictionaries, skipping any container, reference or dictionary already seen.
+    fn reference<V: Visitor>(&mut self, mut r: ObjRef, mut depth: usize, page: Option<usize>, v: &mut V) {
+        let mut chain = Vec::new();
+        loop {
+            if depth > MAX_DEPTH {
+                return;
+            }
+            if self.seen.contains(&r) || chain.contains(&r) {
+                self.seen.extend(chain);
+                return;
+            }
+            let target = self.doc.get(r);
+            if matches!(&*target, Object::Int(_)) {
+                self.mark_content();
+                return;
+            }
+            if let Object::Ref(next) = &*target {
+                chain.push(r);
+                r = *next;
+                depth += 1;
+                continue;
+            }
+            self.seen.extend(chain);
+            self.seen.insert(r);
+            let array_len = target.as_array().map_or(0, Vec::len);
+            if array_len > 0 {
+                self.tasks.push(Task::Items { loc: Loc { owner: target, path: Vec::new() }, next: 0, len: array_len, depth: depth + 1, page });
+                return;
+            }
+            if target.as_dict().is_some() {
+                self.dict(&Loc { owner: target, path: Vec::new() }, depth, page, Some(r), v);
+            }
             return;
-        }
-        let target = self.doc.get(r);
-        if target.as_dict().is_some() {
-            self.dict(&Loc { owner: target, path: Vec::new() }, depth, page, Some(r), v);
         }
     }
 
@@ -336,14 +363,14 @@ impl Walker<'_> {
     /// dictionary with /S is an element, and its /K kids are read inside it.
     fn dict<V: Visitor>(&mut self, loc: &Loc, depth: usize, page: Option<usize>, object: Option<ObjRef>, v: &mut V) {
         let Some(d) = loc.value().and_then(|o| o.as_dict()) else { return };
-        match d.name(b"Type") {
+        match self.name_of(d, b"Type").as_deref() {
             Some(b"MCR") => return self.mark_content(),
             Some(b"OBJR") => {
                 self.mark_content();
                 let annotation = d
                     .get(b"Obj")
                     .and_then(Object::as_ref)
-                    .is_some_and(|o| self.doc.get(o).as_dict().is_some_and(|a| a.contains(b"Subtype") && a.contains(b"Rect")));
+                    .is_some_and(|o| self.doc.resolve(&Object::Ref(o)).as_dict().is_some_and(|a| a.contains(b"Subtype") && a.contains(b"Rect")));
                 if annotation && let Some(parent) = self.frames.last_mut() {
                     parent.annot = true;
                 }
@@ -351,10 +378,10 @@ impl Walker<'_> {
             }
             _ => {}
         }
-        let Some(s) = d.name(b"S") else { return };
+        let Some(s) = self.name_of(d, b"S") else { return };
         let page = self.page_of(d).or(page);
         let alt = self.has_text(d, b"Alt") || self.has_text(d, b"ActualText");
-        let ty = self.standard(s);
+        let ty = self.standard(&s);
         let kind = kind_of(&ty);
         let attrs = if matches!(kind, Kind::Table | Kind::Td | Kind::Th) { self.attr_dicts(d) } else { Vec::new() };
         let frame = Frame {
@@ -403,6 +430,15 @@ impl Walker<'_> {
 
     fn page_of(&self, d: &Dict) -> Option<usize> {
         d.get(b"Pg").and_then(Object::as_ref).and_then(|r| self.page_index.get(&r).copied())
+    }
+
+    /// The PDF name stored at `key`, resolving indirect references.
+    fn name_of<'a>(&self, d: &'a Dict, key: &[u8]) -> Option<Cow<'a, [u8]>> {
+        match d.get(key)? {
+            Object::Name(n) => Some(Cow::Borrowed(n.as_slice())),
+            o @ Object::Ref(_) => self.doc.resolve(o).as_name().map(|n| Cow::Owned(n.to_vec())),
+            _ => None,
+        }
     }
 
     /// Whether `key` holds a string with some text in it.

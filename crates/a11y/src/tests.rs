@@ -884,6 +884,80 @@ fn cycles_shared_kids_and_missing_kids_are_read_once() {
 }
 
 #[test]
+fn indirect_k_arrays_in_struct_tree_root_and_elements_are_walked() {
+    // 1: Catalog, 2: StructTreeRoot (/K -> 3 0 R indirect array),
+    // 3: [4 0 R 7 0 R], 4: Document (/K -> 5 0 R indirect array),
+    // 5: [6 0 R], 6: Figure without /Alt, 7: Figure without /Alt.
+    let doc = pdf(
+        &[
+            "<< /Type /Catalog /StructTreeRoot 2 0 R >>".into(),
+            "<< /Type /StructTreeRoot /K 3 0 R >>".into(),
+            "[4 0 R 7 0 R]".into(),
+            "<< /S /Document /K 5 0 R >>".into(),
+            "[6 0 R]".into(),
+            "<< /S /Figure >>".into(),
+            "<< /S /Figure >>".into(),
+        ],
+        "",
+    );
+    let r = checked(&doc, &[Rule::FiguresAltText]);
+    assert_eq!(status(&r, Rule::FiguresAltText), Status::Failed);
+    let objects: Vec<Option<u32>> = r.result(Rule::FiguresAltText).unwrap().findings.iter().map(|f| f.object.map(|o| o.num)).collect();
+    assert_eq!(objects, [Some(6), Some(7)]);
+}
+
+#[test]
+fn indirect_k_mcids_count_as_content_for_alt_text() {
+    // 3: Document, 4: Figure with indirect /K array [0] (obj 9),
+    // 5: Figure with indirect /K int 0 (obj 10),
+    // 6: second Figure sharing indirect /K int 0 (obj 10),
+    // 7 & 8: two Figures sharing a chained indirect /K int (obj 11 -> obj 12 -> 0).
+    let doc = structure_doc(&[
+        "<< /S /Document /K [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R] >>".into(),
+        "<< /S /Figure /Alt (Chart) /K 9 0 R >>".into(),
+        "<< /S /Figure /Alt (Diagram) /K 10 0 R >>".into(),
+        "<< /S /Figure /Alt (Shared MCID) /K 10 0 R >>".into(),
+        "<< /S /Figure /Alt (Chained MCID 1) /K 11 0 R >>".into(),
+        "<< /S /Figure /Alt (Chained MCID 2) /K 11 0 R >>".into(),
+        "[0]".into(),
+        "0".into(),
+        "12 0 R".into(),
+        "0".into(),
+    ]);
+    let r = checked(&doc, &[Rule::AltTextAssociated]);
+    assert_eq!(status(&r, Rule::AltTextAssociated), Status::Passed, "{:?}", r.result(Rule::AltTextAssociated));
+}
+
+#[test]
+fn chained_indirect_k_references_are_followed() {
+    // 3: Document (/K -> 4 0 R), 4: 5 0 R, 5: [6 0 R], 6: Figure without /Alt.
+    let doc = structure_doc(&["<< /S /Document /K 4 0 R >>".into(), "5 0 R".into(), "[6 0 R]".into(), "<< /S /Figure >>".into()]);
+    let r = checked(&doc, &[Rule::FiguresAltText]);
+    assert_eq!(status(&r, Rule::FiguresAltText), Status::Failed);
+    let found = &r.result(Rule::FiguresAltText).unwrap().findings;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].object.map(|o| o.num), Some(6));
+}
+
+#[test]
+fn cyclic_indirect_k_references_terminate_cleanly() {
+    // 3: Document with cyclic indirect /K kids: 4 self-ref, 5 array containing itself and Figure 6,
+    // and 7 <-> 8 mutual ref cycle.
+    let doc = structure_doc(&[
+        "<< /S /Document /K [4 0 R 5 0 R 7 0 R] >>".into(),
+        "4 0 R".into(),
+        "[5 0 R 6 0 R]".into(),
+        "<< /S /Figure >>".into(),
+        "8 0 R".into(),
+        "7 0 R".into(),
+    ]);
+    let r = checked(&doc, &[Rule::FiguresAltText]);
+    let found = &r.result(Rule::FiguresAltText).unwrap().findings;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].object.map(|o| o.num), Some(6));
+}
+
+#[test]
 fn structure_findings_identify_indirect_elements_without_guessing_inline_objects() {
     let doc = structure_doc(&["<< /S /Document /K [4 0 R << /S /Figure >>] >>".into(), "<< /S /Figure >>".into()]);
     let r = checked(&doc, &[Rule::FiguresAltText]);
