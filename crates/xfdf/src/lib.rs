@@ -13,7 +13,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 
@@ -58,6 +58,10 @@ pub enum DataError {
     /// the names, as the caller wants them said.
     #[error("the form refused every value in the file, so nothing was imported: {0}")]
     Refused(String),
+    /// Every comment of the file is on a page this document does not have ([`Report::off_pages`]):
+    /// the comments, as formatted by [`off_page_text`].
+    #[error("the document does not have the pages of the comments in the file, so nothing was imported: {0}")]
+    PagesMissing(String),
     #[error("FDF export exceeds the {0} limit; no data was exported")]
     ExportLimit(&'static str),
     #[error(transparent)]
@@ -104,6 +108,21 @@ pub struct Report {
     /// Comments whose action (/A or /AA) was not imported: an action can run code or open a file,
     /// so none is carried in. The comment itself is imported; each entry is its name.
     pub actions_dropped: Vec<String>,
+    /// The page (from 0) of each comment left out because the document has no such page.
+    pub off_pages: Vec<usize>,
+}
+
+/// The comments an import left out because the document does not have their pages (`off_pages`,
+/// from 0, one entry for each comment): how many there are, and the first five pages.
+pub fn off_page_text(off_pages: &[usize]) -> String {
+    let pages: BTreeSet<usize> = off_pages.iter().map(|p| p.saturating_add(1)).collect();
+    let shown: Vec<String> = pages.iter().take(5).map(usize::to_string).collect();
+    let more = match pages.len().saturating_sub(shown.len()) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    format!("{} comment{} on page{} {}{more}", off_pages.len(), s(off_pages.len()), s(pages.len()), shown.join(", "))
 }
 
 /// Form data as XML, CSV or tab-delimited text (Acrobat's Export data formats).
@@ -388,7 +407,10 @@ fn import_into(doc: &mut Document, bytes: &[u8]) -> Result<Report, DataError> {
         }
     };
     if report.comments == 0 && report.fields == 0 && report.rejected.is_empty() {
-        return Err(DataError::NothingImported);
+        return Err(match report.off_pages.as_slice() {
+            [] => DataError::NothingImported,
+            some => DataError::PagesMissing(off_page_text(some)),
+        });
     }
     Ok(report)
 }

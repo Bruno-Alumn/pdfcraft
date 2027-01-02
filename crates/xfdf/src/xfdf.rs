@@ -1305,6 +1305,7 @@ pub(crate) fn import_xfdf_with(
                 continue;
             };
             let Some(page) = target_page.or(own_page).and_then(|p| pages.get(p).copied()) else {
+                report.off_pages.extend(own_page);
                 skip(&mut by_name);
                 continue;
             };

@@ -4,7 +4,7 @@ use super::{
     image_content_type, is_xfa_data_file, js, mark_source, measure, model_poster, strip_xfa, unrestricted, xfa, xfa_after_data_change,
 };
 use crate::SourceProblem;
-use crate::sources::{comment_source, import_pdf_comments};
+use crate::sources::{comment_source, import_pdf_comments, note_off_pages};
 use pdfcraft_content::Matrix;
 
 /// Whether the opening password allows an edit (§7.6.4.2, Table 22).
@@ -698,6 +698,71 @@ fn unembed_fonts(
     Ok(done)
 }
 
+/// Import comments and/or form data from XFDF, FDF, XML, CSV, tab-delimited text, XFA data,
+/// or another PDF's comments.
+fn run_import_data(doc: &mut pdfcraft_cos::Document, name: &str, bytes: &Arc<Vec<u8>>, cx: &mut EditCtx) -> Result<(), EditError> {
+    if bytes.starts_with(b"%PDF-") {
+        check_import_permission(cx.permissions.as_ref(), true, false)?;
+        let src = comment_source(bytes).map_err(|p| EditError::Source(format!("{name}: {p}")))?;
+        return import_pdf_comments(doc, &src);
+    }
+    // An XFA form takes XFA data files (XDP, datasets, or a data document) as its data;
+    // XFDF, FDF, Acrobat's XML and tables go the usual way.
+    let text = (pdfcraft_xfa::read_packets(doc).ok().flatten().is_some()).then(|| decode_data_file(bytes)).flatten();
+    match text {
+        Some(Ok(text)) if is_xfa_data_file(&text) => {
+            let expect_root = cx.xfa.as_ref().and_then(|t| t.root.common.name.clone());
+            check_import_permission(cx.permissions.as_ref(), false, true)?;
+            let r = pdfcraft_xfa::import_data(doc, &text, expect_root.as_deref(), cx.xfa_datasets).map_err(|e| EditError::Write(e.to_string()))?;
+            cx.xfa_datasets = r.stream.or(cx.xfa_datasets);
+            cx.xfa_out.errors.extend(r.warnings);
+            cx.xfa_out.console.push(format!("Imported XFA data: {} node(s)", r.nodes));
+            xfa_after_data_change(doc, cx, true)
+        }
+        Some(Err(why)) if !bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-") => Err(EditError::Invalid(why)),
+        _ => {
+            // A PDF with bytes before its header, within the 1,024 the reader allows, is read
+            // as a PDF when it is not a data file. A file the PDF reader cannot open keeps
+            // the data importer's error.
+            let mut data = doc.clone();
+            match pdfcraft_xfdf::import(&mut data, bytes) {
+                Ok(report) => {
+                    check_import_permission(
+                        cx.permissions.as_ref(),
+                        report.comments > 0 || !report.off_pages.is_empty(),
+                        report.fields > 0 || !report.rejected.is_empty(),
+                    )?;
+                    // The importer hands back what the form refused. When that is all the
+                    // file gave, nothing was imported: say so, and leave the document
+                    // (and its Undo and Redo) as it was.
+                    if report.fields == 0 && report.comments == 0 && !report.rejected.is_empty() {
+                        return Err(pdfcraft_xfdf::DataError::Refused(listed_names(&report.rejected)).into());
+                    }
+                    note_skipped(&mut data, &report);
+                    note_actions_dropped(&mut data, &report);
+                    note_rejected(&mut data, &report);
+                    note_off_pages(&mut data, &report.off_pages);
+                    *doc = data;
+                    Ok(())
+                }
+                Err(e @ pdfcraft_xfdf::DataError::PagesMissing(_)) => {
+                    check_import_permission(cx.permissions.as_ref(), true, false)?;
+                    Err(e.into())
+                }
+                Err(e) if bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-") => match comment_source(bytes) {
+                    Ok(src) => {
+                        check_import_permission(cx.permissions.as_ref(), true, false)?;
+                        import_pdf_comments(doc, &src)
+                    }
+                    Err(SourceProblem::Unreadable(_)) => Err(e.into()),
+                    Err(p) => Err(EditError::Source(format!("{name}: {p}"))),
+                },
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+}
+
 /// Perform an edit on a working copy (the caller discards it on error).
 pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut EditCtx) -> Result<(), EditError> {
     match edit {
@@ -1290,59 +1355,7 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
                 return Err(EditError::Edit(pdfcraft_edit::EditError::Invalid("no web addresses were found".into())));
             }
         }
-        Edit::ImportData { name, bytes } if bytes.starts_with(b"%PDF-") => {
-            check_import_permission(cx.permissions.as_ref(), true, false)?;
-            let src = comment_source(bytes).map_err(|p| EditError::Source(format!("{name}: {p}")))?;
-            import_pdf_comments(doc, &src)?;
-        }
-        Edit::ImportData { name, bytes } => {
-            // An XFA form takes XFA data files (XDP, datasets, or a data document) as its data;
-            // XFDF, FDF, Acrobat's XML and tables go the usual way.
-            let text = (pdfcraft_xfa::read_packets(doc).ok().flatten().is_some()).then(|| decode_data_file(bytes)).flatten();
-            match text {
-                Some(Ok(text)) if is_xfa_data_file(&text) => {
-                    let expect_root = cx.xfa.as_ref().and_then(|t| t.root.common.name.clone());
-                    check_import_permission(cx.permissions.as_ref(), false, true)?;
-                    let r = pdfcraft_xfa::import_data(doc, &text, expect_root.as_deref(), cx.xfa_datasets)
-                        .map_err(|e| EditError::Write(e.to_string()))?;
-                    cx.xfa_datasets = r.stream.or(cx.xfa_datasets);
-                    cx.xfa_out.errors.extend(r.warnings);
-                    cx.xfa_out.console.push(format!("Imported XFA data: {} node(s)", r.nodes));
-                    xfa_after_data_change(doc, cx, true)?;
-                }
-                Some(Err(why)) if !bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-") => return Err(EditError::Invalid(why)),
-                _ => {
-                    // A PDF with bytes before its header, within the 1,024 the reader allows, is read
-                    // as a PDF when it is not a data file. A file the PDF reader cannot open keeps
-                    // the data importer's error.
-                    let mut data = doc.clone();
-                    match pdfcraft_xfdf::import(&mut data, bytes) {
-                        Ok(report) => {
-                            check_import_permission(cx.permissions.as_ref(), report.comments > 0, report.fields > 0 || !report.rejected.is_empty())?;
-                            // The importer hands back what the form refused. When that is all the
-                            // file gave, nothing was imported: say so, and leave the document
-                            // (and its Undo and Redo) as it was.
-                            if report.fields == 0 && report.comments == 0 && !report.rejected.is_empty() {
-                                return Err(pdfcraft_xfdf::DataError::Refused(listed_names(&report.rejected)).into());
-                            }
-                            note_skipped(&mut data, &report);
-                            note_actions_dropped(&mut data, &report);
-                            note_rejected(&mut data, &report);
-                            *doc = data;
-                        }
-                        Err(e) if bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-") => match comment_source(bytes) {
-                            Ok(src) => {
-                                check_import_permission(cx.permissions.as_ref(), true, false)?;
-                                import_pdf_comments(doc, &src)?
-                            }
-                            Err(SourceProblem::Unreadable(_)) => return Err(e.into()),
-                            Err(p) => return Err(EditError::Source(format!("{name}: {p}"))),
-                        },
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-            }
-        }
+        Edit::ImportData { name, bytes } => run_import_data(doc, name, bytes, cx)?,
         Edit::RemoveHidden { which } => {
             pdfcraft_redact::sanitize::remove_hidden(doc, which)?;
         }

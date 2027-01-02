@@ -48,11 +48,24 @@ pub(crate) fn open_source_into(name: &str, bytes: &Arc<Vec<u8>>, dest: &pdfcraft
     source_document_if(bytes, None, permitted).map_err(|p| EditError::Source(format!("{name}: {p}")))
 }
 
+/// Says in the repair log which comments an import left out because the document does not have
+/// their pages.
+pub(crate) fn note_off_pages(doc: &mut pdfcraft_cos::Document, off_pages: &[usize]) {
+    if !off_pages.is_empty() {
+        doc.note_repair(format!("didn't import {}: the document has no such page", pdfcraft_xfdf::off_page_text(off_pages)));
+    }
+}
+
 /// Import the comments of `src` onto the pages of `doc` with the same numbers.
 pub(crate) fn import_pdf_comments(doc: &mut pdfcraft_cos::Document, src: &pdfcraft_cos::Document) -> Result<(), EditError> {
+    let off_pages = pdfcraft_organize::comments_past_the_end(doc, src)?;
     if pdfcraft_organize::import_comments(doc, src)? == 0 {
-        return Err(pdfcraft_xfdf::DataError::NothingImported.into());
+        return Err(EditError::Data(match off_pages.as_slice() {
+            [] => pdfcraft_xfdf::DataError::NothingImported,
+            some => pdfcraft_xfdf::DataError::PagesMissing(pdfcraft_xfdf::off_page_text(some)),
+        }));
     }
+    note_off_pages(doc, &off_pages);
     Ok(())
 }
 

@@ -543,10 +543,12 @@ pub(crate) fn import_fdf(doc: &mut Document, bytes: &[u8]) -> Result<Report, Dat
         let Some(mut src) = fdf.resolve(&a).as_dict().cloned() else { continue };
         // Only a comment of a known type on a page of this document is copied in: its streams
         // become objects of the document.
-        let on_page = src.get(b"Page").and_then(|p| fdf.resolve(p).as_int()).and_then(|p| usize::try_from(p).ok()).is_some_and(|p| p < pages.len());
+        let page = src.get(b"Page").and_then(|p| fdf.resolve(p).as_int()).and_then(|p| usize::try_from(p).ok());
+        let on_page = page.is_some_and(|p| p < pages.len());
         let known =
             src.get(b"Subtype").map(|s| fdf.resolve(s)).is_some_and(|s| s.as_name().is_some_and(|s| SUBTYPES.iter().any(|(x, _)| x.as_bytes() == s)));
         if !on_page || !known {
+            report.off_pages.extend(page.filter(|_| known && !on_page));
             continue;
         }
         // The parent is another comment: link it below rather than copying it in.

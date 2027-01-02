@@ -126,6 +126,14 @@ pub fn import_comments(dst: &mut Document, src: &Document) -> Result<usize, Orga
     Ok(planned.len())
 }
 
+/// The page (from 0) of each comment [`import_comments`] leaves out because `dst` has fewer pages
+/// than `src`.
+pub fn comments_past_the_end(dst: &Document, src: &Document) -> Result<Vec<usize>, OrganizeError> {
+    let pages = walk(dst)?.len();
+    let past = walk(src)?.into_iter().enumerate().skip(pages);
+    Ok(past.flat_map(|(i, (page, _))| std::iter::repeat_n(i, page_comments(src, page).len())).collect())
+}
+
 /// Choose the object a comment is copied into: the comment of `annots` with its name, or a new
 /// object. Returns it with the dictionary to copy.
 fn reserve(dst: &mut Document, src: &Document, annots: &mut PageAnnots, mut dict: Dict) -> (ObjRef, Dict) {

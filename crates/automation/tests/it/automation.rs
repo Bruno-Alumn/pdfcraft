@@ -8883,6 +8883,40 @@ fn form_data_import_response_names_the_fields_the_form_refused() {
     assert!(e.to_string().contains("nothing was imported") && e.to_string().contains("\"Choice\""), "{e}");
 }
 
+/// #12069: an import onto a document with fewer pages takes the comments it can and says how many it
+/// left out and which pages they are on; when that is all of them, the import fails and says so.
+#[test]
+fn a_comment_import_names_the_pages_the_document_does_not_have() {
+    let dir = workdir("import-off-pages");
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
+    for (page, x) in [(1, 30), (3, 30), (3, 90)] {
+        ok(&mut a, "comment_add", json!({ "doc": doc, "page": page, "type": "note", "at": [x, 30], "contents": format!("On page {page}") }));
+    }
+    let short = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
+    ok(&mut a, "page_delete", json!({ "doc": short, "pages": [2, 3] }));
+    let save = |a: &mut Automation, name: &str| {
+        for ext in ["xfdf", "fdf"] {
+            ok(a, "doc_export_data", json!({ "doc": doc, "path": format!("{name}.{ext}"), "what": "comments" }));
+        }
+        ok(a, "doc_save", json!({ "doc": doc, "path": format!("{name}.pdf") }));
+    };
+    save(&mut a, "all");
+    ok(&mut a, "comment_delete", json!({ "doc": doc, "page": 1, "index": 1 }));
+    save(&mut a, "past");
+    for ext in ["xfdf", "fdf", "pdf"] {
+        let r = ok(&mut a, "doc_import_data", json!({ "doc": short, "path": format!("all.{ext}") }));
+        let repairs = r["import_repairs"].as_array().unwrap();
+        assert!(repairs.len() == 1 && repairs[0].as_str().unwrap().contains("2 comments on page 3"), "{ext}: {r}");
+        let list = ok(&mut a, "comment_list", json!({ "doc": short }));
+        let comments = list["comments"].as_array().unwrap();
+        assert!(comments.len() == 1 && comments[0]["contents"] == "On page 1", "{ext}: {list}");
+        ok(&mut a, "edit_undo", json!({ "doc": short }));
+        let e = err(&mut a, "doc_import_data", json!({ "doc": short, "path": format!("past.{ext}") }));
+        assert!(e.to_string().contains("nothing was imported") && e.to_string().contains("page 3"), "{ext}: {e}");
+    }
+}
+
 #[test]
 fn comments_and_form_data_travel_as_xfdf_fdf_and_text() {
     let dir = workdir("xfdf");
