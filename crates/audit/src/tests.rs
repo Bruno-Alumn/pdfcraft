@@ -2540,3 +2540,78 @@ fn square_unmodeled_occlusion_translucent_b_budget_and_split_approx_fail_closed(
     assert_eq!(findings.len(), 1, "split curved fill must still flag covered text: {findings:?}");
     assert_eq!(findings[0].kind, FindingKind::CoveredText);
 }
+
+#[test]
+fn square_round_cap_unknown_color_transparency_group_and_dense_multi_subpath_strokes() {
+    let annot = "<< /Type /Annot /Subtype /Square /Rect [95 685 200 725] /AP << /N 7 0 R >> >>";
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 105 40]";
+
+    // 1) Round-capped stroke (`1 J`) does not erase earlier black fill in the unpainted cap corners.
+    let round_cap_annot = "<< /Type /Annot /Subtype /Square /Rect [0 0 3000 2000] /AP << /N 7 0 R >> >>";
+    let round_cap_stream = b"0 g 0 0 3000 2000 re f\n0.85 G 1 J 2000 w 1000 1000 m 2000 1000 l S\n";
+    let round_cap_form = "/Type /XObject /Subtype /Form /BBox [0 0 3000 2000]";
+    let mut b = Builder::new();
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 3000 2000] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R] >>");
+    b.add_stream(b"BT /F1 24 Tf 100 100 Td (SECRET) Tj ET\n");
+    b.add(FONT);
+    b.add(round_cap_annot);
+    b.add_stream_with(round_cap_stream, round_cap_form);
+    let findings = audit_redactions(&open(b.build())).expect("audit must run");
+    assert_eq!(findings.len(), 1, "round cap must not erase earlier black fill: {findings:?}");
+    assert_eq!(findings[0].kind, FindingKind::CoveredText);
+
+    // 2) Unreadable Separation fill over white text is recorded as unknown (`None`) and flagged.
+    let mut b = Builder::new();
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R] >>");
+    b.add_stream(b"BT /F1 24 Tf 1 g 100 700 Td (SECRET) Tj ET\n");
+    b.add(FONT);
+    b.add(annot);
+    b.add_stream_with(
+        b"/Spot cs 1 scn 0 0 105 40 re f\n",
+        "/Type /XObject /Subtype /Form /BBox [0 0 105 40] /Resources << /ColorSpace << /Spot [/Separation /White /DeviceGray << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [1] /N 1 >>] >> >>",
+    );
+    let findings = audit_redactions(&open(b.build())).expect("audit must run");
+    assert_eq!(findings.len(), 1, "unknown Separation fill over white text must be flagged: {findings:?}");
+
+    // 3) Pattern fill stays inexact and does not erase earlier black fill.
+    let findings = audit_square_annot(annot, &[], Some((b"0 g 0 0 105 40 re f\n/Pattern cs /P1 scn 0 0 105 40 re f\n", form)));
+    assert_eq!(findings.len(), 1, "Pattern fill must not erase earlier black fill: {findings:?}");
+
+    // 4) Transparency `/Group` Form XObject keeps outer `/ca 0.3` even when inner stream sets `/ca 1`.
+    let mut b = Builder::new();
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R] >>");
+    b.add_stream(b"BT /F1 24 Tf 100 700 Td (SECRET) Tj ET\n");
+    b.add(FONT);
+    b.add(annot);
+    b.add_stream_with(
+        b"0 g 0 0 105 40 re f\n/GS0 gs /Fm0 Do\n",
+        "/Type /XObject /Subtype /Form /BBox [0 0 105 40] /Resources << /ExtGState << /GS0 << /ca 0.3 >> >> /XObject << /Fm0 8 0 R >> >>",
+    );
+    b.add_stream_with(
+        b"/GS1 gs 0.85 g 0 0 105 40 re f\n",
+        "/Type /XObject /Subtype /Form /BBox [0 0 105 40] /Group << /S /Transparency >> /Resources << /ExtGState << /GS1 << /ca 1 >> >>",
+    );
+    let findings = audit_redactions(&open(b.build())).expect("audit must run");
+    assert_eq!(findings.len(), 1, "transparency group outer alpha must stay inexact: {findings:?}");
+    assert_eq!(findings[0].kind, FindingKind::CoveredText);
+
+    // 5) Dense 2 pt horizontal lines stroked in one multi-subpath `S` cover SECRET; a single 2 pt line does not.
+    let mut dense = String::from("0 G 2 w\n");
+    for y in (1..40).step_by(2) {
+        let _ = std::fmt::Write::write_fmt(&mut dense, format_args!("0 {y} m 105 {y} l\n"));
+    }
+    dense.push_str("S\n");
+    let findings = audit_square_annot(annot, &[], Some((dense.as_bytes(), form)));
+    assert_eq!(findings.len(), 1, "dense multi-subpath strokes must be flagged: {findings:?}");
+    assert_eq!(findings[0].kind, FindingKind::CoveredText);
+
+    let single_thin = b"0 G 2 w 0 20 m 105 20 l S\n";
+    let findings = audit_square_annot(annot, &[], Some((single_thin, form)));
+    assert!(findings.is_empty(), "a single thin stroke stays unreported: {findings:?}");
+}

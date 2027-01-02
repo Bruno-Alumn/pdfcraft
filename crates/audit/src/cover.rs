@@ -107,6 +107,7 @@ impl BaseSpace {
 enum ColorSpace {
     Base(BaseSpace),
     Indexed { base: BaseSpace, hival: usize, table: Rc<[u8]> },
+    Pattern,
     Unsupported,
 }
 
@@ -118,8 +119,13 @@ struct Gs {
     /// The stroking colour space (`CS`), which `SC`/`SCN` read.
     stroke_cs: ColorSpace,
     fill: [f64; 3],
+    /// Whether `fill` was resolved from a supported colour space (false for Separation, DeviceN,
+    /// Lab, Pattern, or unreadable operands).
+    fill_color_known: bool,
     alpha: f64,
     stroke: [f64; 3],
+    /// Whether `stroke` was resolved from a supported colour space.
+    stroke_color_known: bool,
     stroke_alpha: f64,
     clip: Clip,
     text_render_mode: u8,
@@ -135,6 +141,9 @@ struct Gs {
     non_normal_blend: bool,
     /// A soft mask (`/SMask` other than `/None` or `null`) is active.
     has_smask: bool,
+    /// Inside a transparency `/Group` Form XObject whose outer state had `alpha < 1`, a
+    /// non-Normal blend mode, or a soft mask. Inner `gs` operators cannot clear this.
+    group_inexact: bool,
     /// A non-empty stroke dash pattern (`d` or `/D`) is active.
     dashed: bool,
 }
@@ -244,6 +253,9 @@ fn join_along(mut rects: Vec<[f64; 4]>, axis: usize) -> Vec<[f64; 4]> {
 /// A rectangle in user space with its winding direction (+1 counterclockwise, -1 clockwise).
 type WoundRect = ([f64; 4], i8);
 
+/// Most straight stroke segments kept across subpaths of one path before failing closed.
+const MAX_STROKE_SEGMENTS: usize = 4096;
+
 /// The path under construction, as far as the audit cares about it: every closed rectangular
 /// subpath it holds, so a fill paints all of them (ISO 32000-2 §8.5.3.3), not just the last.
 #[derive(Default)]
@@ -254,6 +266,11 @@ struct Path {
     /// The `m`/`l` subpath being built, corners already mapped to user space; `true` once closed
     /// by `h`. `None` when there is none, or when it can no longer be a rectangle.
     lines: Option<(Vec<[f64; 2]>, bool)>,
+    /// Finished `m`/`l` segments across subpaths (up to [`MAX_STROKE_SEGMENTS`]), so dense
+    /// multi-subpath thin strokes in one `S` can be measured together.
+    segments: Vec<([f64; 2], [f64; 2])>,
+    /// More than [`MAX_STROKE_SEGMENTS`] segments in one path.
+    segments_overflow: bool,
     /// More rectangular subpaths than [`MAX_PATH_RECTS`]: the rest are not kept, and a fill that
     /// would paint them fails the audit ([`Path::finish`]).
     too_many: bool,
@@ -284,9 +301,27 @@ impl Path {
         self.close_lines();
     }
 
+    fn record_segments(&mut self, pts: &[[f64; 2]], closed: bool) {
+        if self.segments_overflow || pts.len() < 2 {
+            return;
+        }
+        let extra = pts.len() - 1 + usize::from(closed);
+        if self.segments.len().saturating_add(extra) > MAX_STROKE_SEGMENTS {
+            self.segments_overflow = true;
+            return;
+        }
+        for w in pts.windows(2) {
+            self.segments.push((w[0], w[1]));
+        }
+        if closed && let (Some(&last), Some(&first)) = (pts.last(), pts.first()) {
+            self.segments.push((last, first));
+        }
+    }
+
     /// Ends the `m`/`l` subpath being built, keeping it when it is a rectangle.
     fn close_lines(&mut self) {
-        if let Some((pts, _)) = self.lines.take() {
+        if let Some((pts, closed)) = self.lines.take() {
+            self.record_segments(&pts, closed);
             match lines_rect(&pts) {
                 Some(r) => self.keep(r),
                 // Corners on one line, or fewer than three, enclose nothing.
@@ -352,30 +387,64 @@ impl Path {
     /// drawn in, and its extent along a page direction is that direction's length under the
     /// transposed matrix, so a non-uniform scale widens only the strokes it stretches across.
     fn stroked_rect(&self, gs: &Gs) -> Option<[f64; 4]> {
-        const EPS: f64 = 1e-6;
         if self.unreadable || self.multiple {
             return None;
         }
         let (pts, _) = self.lines.as_ref()?;
         let [a, b] = <[[f64; 2]; 2]>::try_from(pts.as_slice()).ok()?;
-        let [m0, m1, m2, m3, ..] = gs.ctm.0;
-        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let len = dx.hypot(dy);
-        let half = gs.width * (m3 * dx - m2 * dy).hypot(m0 * dy - m1 * dx) / len / 2.0;
-        if half.is_nan() || half <= EPS {
+        segment_stroked_rect(a, b, gs)
+    }
+
+    /// All straight segments of `self` (finished subpaths plus the open `m`/`l` subpath), if
+    /// within [`MAX_STROKE_SEGMENTS`].
+    fn all_segments(&self, force_close: bool) -> Option<Vec<([f64; 2], [f64; 2])>> {
+        if self.segments_overflow {
             return None;
         }
-        let cap = if gs.cap == 0 { 0.0 } else { gs.width * (m0 * dx + m1 * dy).hypot(m2 * dx + m3 * dy) / len / 2.0 };
-        if cap.is_nan() {
-            return None;
+        let mut out = self.segments.clone();
+        if let Some((pts, closed)) = &self.lines
+            && pts.len() >= 2
+        {
+            let close = *closed || force_close;
+            let extra = pts.len() - 1 + usize::from(close);
+            if out.len().saturating_add(extra) > MAX_STROKE_SEGMENTS {
+                return None;
+            }
+            for w in pts.windows(2) {
+                out.push((w[0], w[1]));
+            }
+            if close && let (Some(&last), Some(&first)) = (pts.last(), pts.first()) {
+                out.push((last, first));
+            }
         }
-        if (a[1] - b[1]).abs() <= EPS && (a[0] - b[0]).abs() > EPS {
-            Some([a[0].min(b[0]) - cap, a[1] - half, a[0].max(b[0]) + cap, a[1] + half])
-        } else if (a[0] - b[0]).abs() <= EPS && (a[1] - b[1]).abs() > EPS {
-            Some([a[0] - half, a[1].min(b[1]) - cap, a[0] + half, a[1].max(b[1]) + cap])
-        } else {
-            None
-        }
+        Some(out)
+    }
+}
+
+/// The stroked rectangle of one axis-aligned segment `(a, b)` under `gs`, or `None` if diagonal,
+/// degenerate, or non-finite.
+fn segment_stroked_rect(a: [f64; 2], b: [f64; 2], gs: &Gs) -> Option<[f64; 4]> {
+    const EPS: f64 = 1e-6;
+    let [m0, m1, m2, m3, ..] = gs.ctm.0;
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len = dx.hypot(dy);
+    if len <= EPS {
+        return None;
+    }
+    let half = gs.width * (m3 * dx - m2 * dy).hypot(m0 * dy - m1 * dx) / len / 2.0;
+    if half.is_nan() || half <= EPS {
+        return None;
+    }
+    let cap = if gs.cap == 0 { 0.0 } else { gs.width * (m0 * dx + m1 * dy).hypot(m2 * dx + m3 * dy) / len / 2.0 };
+    if cap.is_nan() {
+        return None;
+    }
+    if (a[1] - b[1]).abs() <= EPS && (a[0] - b[0]).abs() > EPS {
+        Some([a[0].min(b[0]) - cap, a[1] - half, a[0].max(b[0]) + cap, a[1] + half])
+    } else if (a[0] - b[0]).abs() <= EPS && (a[1] - b[1]).abs() > EPS {
+        Some([a[0] - half, a[1].min(b[1]) - cap, a[0] + half, a[1].max(b[1]) + cap])
+    } else {
+        None
     }
 }
 
@@ -563,8 +632,10 @@ impl Default for Gs {
             cs: ColorSpace::Base(BaseSpace::Gray),
             stroke_cs: ColorSpace::Base(BaseSpace::Gray),
             fill: [0.0, 0.0, 0.0],
+            fill_color_known: true,
             alpha: 1.0,
             stroke: [0.0, 0.0, 0.0],
+            stroke_color_known: true,
             stroke_alpha: 1.0,
             clip: Clip::Unbounded,
             text_render_mode: 0,
@@ -574,6 +645,7 @@ impl Default for Gs {
             clip_unmodeled: false,
             non_normal_blend: false,
             has_smask: false,
+            group_inexact: false,
             dashed: false,
         }
     }
@@ -715,6 +787,7 @@ impl<'a> Walker<'a> {
     /// for a single stroked axis-aligned rectangle in an appearance stream.
     fn stroke_rect_strips(box_r: [f64; 4], annot_rect: [f64; 4], gs: &Gs) -> Vec<AppearancePaint> {
         const EPS: f64 = 1e-6;
+        let rgb = gs.appearance_rgb(true);
         let [x0, y0, x1, y1] = box_r;
         let [m0, m1, m2, m3, ..] = gs.ctm.0;
         let hx = gs.width * m0.hypot(m2) / 2.0;
@@ -723,7 +796,7 @@ impl<'a> Walker<'a> {
             return gs
                 .clip
                 .visible_rect(annot_rect)
-                .map(|rect| AppearancePaint { rect, rgb: Some(gs.stroke), exact: false, stroke_width: None })
+                .map(|rect| AppearancePaint { rect, rgb, exact: false, stroke_width: None })
                 .into_iter()
                 .collect();
         }
@@ -744,7 +817,7 @@ impl<'a> Walker<'a> {
         strips
             .into_iter()
             .filter_map(|strip| gs.clip.visible_rect(strip))
-            .map(|rect| AppearancePaint { rect, rgb: Some(gs.stroke), exact, stroke_width: None })
+            .map(|rect| AppearancePaint { rect, rgb, exact, stroke_width: None })
             .collect()
     }
 
@@ -755,18 +828,15 @@ impl<'a> Walker<'a> {
         if gs.stroke_alpha < 1.0 || path.is_empty() || matches!(gs.clip, Clip::Empty) {
             return Vec::new();
         }
-        let exact = gs.exact_occlusion(true);
+        let rgb = gs.appearance_rgb(true);
+        // Round caps (`1 J`) leave unpainted corners inside their bounding box, so they must not
+        // erase earlier paint as exact occlusion.
+        let line_exact = gs.exact_occlusion(true) && gs.cap != 1;
         if let Some(r) = stroked {
-            return gs
-                .clip
-                .visible_rect(r)
-                .map(|rect| AppearancePaint { rect, rgb: Some(gs.stroke), exact, stroke_width: None })
-                .into_iter()
-                .collect();
+            return gs.clip.visible_rect(r).map(|rect| AppearancePaint { rect, rgb, exact: line_exact, stroke_width: None }).into_iter().collect();
         }
-        let closed = !path.rects.is_empty()
-            || matches!(operator, b"s" | b"b" | b"b*")
-            || matches!(&path.lines, Some((pts, closed)) if *closed || pts.len() == 5);
+        let force_close = matches!(operator, b"s" | b"b" | b"b*");
+        let closed = !path.rects.is_empty() || force_close || matches!(&path.lines, Some((pts, closed)) if *closed || pts.len() == 5);
         if closed
             && !path.multiple
             && !path.unreadable
@@ -779,6 +849,62 @@ impl<'a> Walker<'a> {
         if width.is_finite() && width <= EPS {
             return Vec::new();
         }
+        // Multiple axis-aligned `re` subpaths stroked in one operator: emit strips for each so
+        // dense thin rectangle grids are measured together by union area.
+        if !path.unreadable
+            && !path.skewed
+            && !path.too_many
+            && !path.unread_area
+            && !path.rects.is_empty()
+            && path.segments.is_empty()
+            && path.lines.is_none()
+            && path.rects.len() <= MAX_STROKE_SEGMENTS / 4
+        {
+            return path.rects.iter().flat_map(|(r, _)| Self::stroke_rect_strips(*r, annot_rect, gs)).collect();
+        }
+        // Multi-subpath straight segments stroked in one operator (e.g. dense hatching): keep
+        // axis-aligned segments individually so union coverage measures them together, and keep
+        // dense non-axis-aligned hatching from being dropped as a single thin stroke.
+        if !path.unreadable && !path.unread_area && path.rects.is_empty() {
+            match path.all_segments(force_close) {
+                Some(segs) if !segs.is_empty() => {
+                    let axis: Option<Vec<[f64; 4]>> =
+                        segs.iter().filter(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1]) > EPS).map(|&(a, b)| segment_stroked_rect(a, b, gs)).collect();
+                    if let Some(rects) = axis {
+                        return rects
+                            .into_iter()
+                            .filter_map(|r| gs.clip.visible_rect(r))
+                            .map(|rect| AppearancePaint { rect, rgb, exact: line_exact, stroke_width: None })
+                            .collect();
+                    }
+                    let mut pts = Vec::with_capacity(segs.len().saturating_mul(2));
+                    let mut total_len = 0.0;
+                    for &(a, b) in &segs {
+                        pts.push(a);
+                        pts.push(b);
+                        total_len += (b[0] - a[0]).hypot(b[1] - a[1]);
+                    }
+                    let bbox = if width.is_finite() { points_bbox(&pts, width).unwrap_or(annot_rect) } else { annot_rect };
+                    let bbox_area = (bbox[2] - bbox[0]).max(0.0) * (bbox[3] - bbox[1]).max(0.0);
+                    let dense = segs.len() > 1 && width.is_finite() && bbox_area > EPS && total_len * width >= 0.4 * bbox_area;
+                    return gs
+                        .clip
+                        .visible_rect(bbox)
+                        .map(|rect| AppearancePaint { rect, rgb, exact: false, stroke_width: (width.is_finite() && !dense).then_some(width) })
+                        .into_iter()
+                        .collect();
+                }
+                None => {
+                    return gs
+                        .clip
+                        .visible_rect(annot_rect)
+                        .map(|rect| AppearancePaint { rect, rgb, exact: false, stroke_width: None })
+                        .into_iter()
+                        .collect();
+                }
+                _ => {}
+            }
+        }
         let bbox = if width.is_finite()
             && !path.unreadable
             && !path.multiple
@@ -789,9 +915,10 @@ impl<'a> Walker<'a> {
         } else {
             annot_rect
         };
+        let overflow = path.segments_overflow || path.too_many;
         gs.clip
             .visible_rect(bbox)
-            .map(|rect| AppearancePaint { rect, rgb: Some(gs.stroke), exact: false, stroke_width: width.is_finite().then_some(width) })
+            .map(|rect| AppearancePaint { rect, rgb, exact: false, stroke_width: (width.is_finite() && !overflow).then_some(width) })
             .into_iter()
             .collect()
     }
@@ -832,19 +959,20 @@ impl<'a> Walker<'a> {
             if self.out.len().saturating_add(painted.len()) > MAX_PAGE_RECTS {
                 return Err(AuditError::TooManyComparisons);
             }
+            let fill_rgb = gs.appearance_rgb(false);
             for r in painted {
                 self.push_cover(Some(r), gs, false, pos);
                 if self.appearance_rect.is_some()
                     && let Some(rect) = gs.clip.visible_rect(r)
                 {
-                    self.push_appearance_paint(AppearancePaint { rect, rgb: Some(gs.fill), exact: exact_fill, stroke_width: None })?;
+                    self.push_appearance_paint(AppearancePaint { rect, rgb: fill_rgb, exact: exact_fill, stroke_width: None })?;
                 }
             }
             if unmodeled
                 && let Some(annot_rect) = self.appearance_rect
                 && let Some(rect) = gs.clip.visible_rect(annot_rect)
             {
-                self.push_appearance_paint(AppearancePaint { rect, rgb: Some(gs.fill), exact: false, stroke_width: None })?;
+                self.push_appearance_paint(AppearancePaint { rect, rgb: fill_rgb, exact: false, stroke_width: None })?;
             }
         }
         if strokes {
@@ -1115,6 +1243,13 @@ impl<'a> Walker<'a> {
         // The XObject matrix maps form space into the user space active at `Do`.
         let mut sub_gs = gs.clone();
         sub_gs.ctm = matrix.then(&gs.ctm);
+        // A transparency group composites its finished result with the outer alpha, blend mode,
+        // and soft mask, which inner `gs` operators cannot reset.
+        let is_transparency_group =
+            dict.get(b"Group").is_some_and(|g| held(self.doc, g).as_dict().is_some_and(|gd| gd.name(b"S") == Some(b"Transparency")));
+        if is_transparency_group {
+            sub_gs.group_inexact |= gs.alpha < 1.0 || gs.non_normal_blend || gs.has_smask;
+        }
         let bbox = dict.get(b"BBox").map(|value| self.doc.resolve(value));
         if let Some([x0, y0, x1, y1]) =
             bbox.as_deref().and_then(Object::as_array).and_then(|operands| <&[Object; 4]>::try_from(operands.as_slice()).ok()).and_then(|values| {
@@ -1146,14 +1281,14 @@ impl<'a> Walker<'a> {
                 // them, so the gray level is the last operand, as for `rg` and `k`.
                 if let Some([v]) = op.nums::<1>().filter(|v| v[0].is_finite()) {
                     let v = v.clamp(0.0, 1.0);
-                    gs.set_color(stroking, ColorSpace::Base(BaseSpace::Gray), [v, v, v]);
+                    gs.set_color(stroking, ColorSpace::Base(BaseSpace::Gray), [v, v, v], true);
                 }
             }
             b"rg" | b"RG" => {
                 if let Some([r, g, b]) = op.nums::<3>()
                     && [r, g, b].iter().all(|v| v.is_finite())
                 {
-                    gs.set_color(stroking, ColorSpace::Base(BaseSpace::Rgb), [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]);
+                    gs.set_color(stroking, ColorSpace::Base(BaseSpace::Rgb), [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)], true);
                 }
             }
             b"k" | b"K" => {
@@ -1163,19 +1298,21 @@ impl<'a> Walker<'a> {
                     // Naive CMYK -> RGB; good enough to tell black from white.
                     let (c, m, y, k) = (c.clamp(0.0, 1.0), m.clamp(0.0, 1.0), y.clamp(0.0, 1.0), k.clamp(0.0, 1.0));
                     let rgb = [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)];
-                    gs.set_color(stroking, ColorSpace::Base(BaseSpace::Cmyk), rgb);
+                    gs.set_color(stroking, ColorSpace::Base(BaseSpace::Cmyk), rgb, true);
                 }
             }
             b"cs" | b"CS" => {
                 let space = self.resolve_color_space(&op.operands, resources);
-                let rgb = initial_rgb(&space);
-                gs.set_color(stroking, space, rgb);
+                let (rgb, known) = initial_rgb(&space);
+                gs.set_color(stroking, space, rgb, known);
             }
-            // A colour that cannot be worked out is taken as black, never left as an earlier,
-            // perhaps light, one: a dark cover painted that way must not go unreported.
+            // A colour that cannot be worked out is taken as black for page covers, and recorded
+            // as unknown (`None`) for appearance paint so light text under unreadable colour
+            // spaces is not missed.
             b"sc" | b"scn" | b"SC" | b"SCN" => {
-                let rgb = sc_rgb(gs.space(stroking), op).unwrap_or([0.0; 3]);
-                *gs.color(stroking) = rgb;
+                let resolved = sc_rgb(gs.space(stroking), op);
+                *gs.color(stroking) = resolved.unwrap_or([0.0; 3]);
+                gs.set_color_known(stroking, resolved.is_some());
             }
             _ => {}
         }
@@ -1183,10 +1320,13 @@ impl<'a> Walker<'a> {
 
     /// Resolves a colour-space operand list (`cs`) against the page/form `/ColorSpace` resource dictionary.
     fn resolve_color_space(&mut self, operands: &[Object], resources: &Dict) -> ColorSpace {
-        if let [Object::Name(name)] = operands
-            && let Some(b) = base_space(name)
-        {
-            return ColorSpace::Base(b);
+        if let [Object::Name(name)] = operands {
+            if name.as_slice() == b"Pattern" {
+                return ColorSpace::Pattern;
+            }
+            if let Some(b) = base_space(name) {
+                return ColorSpace::Base(b);
+            }
         }
         let doc = self.doc;
         let cs_obj = resources.get(b"ColorSpace").map(|o| held(doc, o));
@@ -1198,6 +1338,7 @@ impl<'a> Walker<'a> {
                 };
                 let resolved = held(doc, entry);
                 match &*resolved {
+                    Object::Name(n) if n.as_slice() == b"Pattern" => ColorSpace::Pattern,
                     Object::Name(n) => base_space(n).map_or(ColorSpace::Unsupported, ColorSpace::Base),
                     Object::Array(arr) => self.resolve_cs_array(arr, cs_dict),
                     _ => ColorSpace::Unsupported,
@@ -1210,13 +1351,16 @@ impl<'a> Walker<'a> {
     }
 
     /// Resolves a colour-space array: a device, ICC-based or CIE-based (`CalGray`, `CalRGB`) space
-    /// by its components, or `[/Indexed base hival lookup]`. Others (`Separation`, `DeviceN`,
-    /// `Lab`, `Pattern`) are not read.
+    /// by its components, or `[/Indexed base hival lookup]`. `Pattern` is tracked so pattern
+    /// paints stay inexact; others (`Separation`, `DeviceN`, `Lab`) are unread.
     fn resolve_cs_array(&mut self, arr: &[Object], cs_dict: Option<&Dict>) -> ColorSpace {
         let doc = self.doc;
         let Some(first) = arr.first().map(|o| held(doc, o)) else {
             return ColorSpace::Unsupported;
         };
+        if first.as_name() == Some(b"Pattern") {
+            return ColorSpace::Pattern;
+        }
         if first.as_name() != Some(b"Indexed") {
             return array_base(doc, arr).map_or(ColorSpace::Unsupported, ColorSpace::Base);
         }
@@ -1349,12 +1493,13 @@ fn indexed_rgb(base: BaseSpace, hival: usize, table: &[u8], idx: f64) -> Option<
 }
 
 /// Initial fill colour installed by `cs` (ISO 32000-2 §8.6.3 / §8.6.5 / §8.6.6.3): black for a
-/// device space, entry 0 for an Indexed one. A space that is not read gets black, as an earlier
-/// light fill must not stand for a colour that is not known.
-fn initial_rgb(cs: &ColorSpace) -> [f64; 3] {
+/// device space, entry 0 for an Indexed one, plus whether the colour is known. A space that is not
+/// read gets black for page covers and `false` so appearance paints treat it as unknown (`None`).
+fn initial_rgb(cs: &ColorSpace) -> ([f64; 3], bool) {
     match cs {
-        ColorSpace::Indexed { base, hival, table } => indexed_rgb(*base, *hival, table, 0.0).unwrap_or([0.0; 3]),
-        ColorSpace::Base(_) | ColorSpace::Unsupported => [0.0; 3],
+        ColorSpace::Indexed { base, hival, table } => indexed_rgb(*base, *hival, table, 0.0).map_or(([0.0; 3], false), |rgb| (rgb, true)),
+        ColorSpace::Base(_) => ([0.0; 3], true),
+        ColorSpace::Pattern | ColorSpace::Unsupported => ([0.0; 3], false),
     }
 }
 
@@ -1371,7 +1516,7 @@ fn sc_rgb(cs: &ColorSpace, op: &Op) -> Option<[f64; 3]> {
             let &[idx] = values.as_slice() else { return None };
             indexed_rgb(*base, *hival, table, idx)
         }
-        ColorSpace::Unsupported => None,
+        ColorSpace::Pattern | ColorSpace::Unsupported => None,
     }
 }
 
@@ -1393,20 +1538,39 @@ impl Gs {
         if stroking { &self.stroke_cs } else { &self.cs }
     }
 
+    fn set_color_known(&mut self, stroking: bool, known: bool) {
+        if stroking {
+            self.stroke_color_known = known;
+        } else {
+            self.fill_color_known = known;
+        }
+    }
+
+    /// Colour recorded on an appearance paint (`None` when the active colour could not be read).
+    fn appearance_rgb(&self, stroking: bool) -> Option<[f64; 3]> {
+        if stroking { self.stroke_color_known.then_some(self.stroke) } else { self.fill_color_known.then_some(self.fill) }
+    }
+
     /// Sets one side's colour space and its colour in it, as `G`/`g`, `RG`/`rg`, `K`/`k` and
     /// `CS`/`cs` do.
-    fn set_color(&mut self, stroking: bool, space: ColorSpace, rgb: [f64; 3]) {
+    fn set_color(&mut self, stroking: bool, space: ColorSpace, rgb: [f64; 3], known: bool) {
         if stroking {
             self.stroke_cs = space;
         } else {
             self.cs = space;
         }
         *self.color(stroking) = rgb;
+        self.set_color_known(stroking, known);
     }
 
     /// Whether an opaque rect/strip painted in this state may exactly occlude earlier layers.
     fn exact_occlusion(&self, for_stroke: bool) -> bool {
-        !self.clip_unmodeled && !self.non_normal_blend && !self.has_smask && (!for_stroke || !self.dashed)
+        !self.clip_unmodeled
+            && !self.non_normal_blend
+            && !self.has_smask
+            && !self.group_inexact
+            && !matches!(self.space(for_stroke), ColorSpace::Pattern)
+            && (!for_stroke || !self.dashed)
     }
 }
 
