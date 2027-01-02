@@ -268,6 +268,7 @@ fn recalculate_values(
         if current != v && matches!(f.kind, FieldKind::Text | FieldKind::Combo) {
             // A combo box's /I (its option indices, ISO 32000-2 Table 234) follows the value, as
             // `write_value` keeps it, so the selection kept never disagrees with the value.
+            // Drop /RV (rich text value, Table 228) too so stale rich text cannot contradict /V.
             let picked = matched.and_then(|i| i64::try_from(i).ok());
             doc.update_dict(f.obj, |d| {
                 d.set(b"V".to_vec(), PdfString::text(&v));
@@ -278,6 +279,7 @@ fn recalculate_values(
                     }
                     _ => {}
                 }
+                d.remove(b"RV");
             })?;
             if let Some(pending) = deferred.as_deref_mut() {
                 pending.insert(obj);

@@ -9088,3 +9088,67 @@ fn a_cached_appearance_keeps_the_mark_of_the_character_it_could_not_draw() {
     }
     assert_eq!(cache.hits(), 1, "the second round came from the cache");
 }
+
+/// Recalculating a text field after `set_value` drops any stale `/RV` (rich text value, ISO
+/// 32000-2 §12.7.4.3 Table 228) so it cannot contradict the updated `/V`.
+#[test]
+fn set_value_recalculation_removes_stale_rich_text_value() {
+    let rv = r#"<?xml version="1.0"?><body xmlns="http://www.w3.org/1999/xhtml"><p>0</p></body>"#;
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [5 0 R 6 0 R] >>".into(),
+        "<< /Fields [5 0 R 6 0 R] /DA (/Helv 0 Tf 0 g) /CO [6 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (A) /V (0) /Rect [50 700 250 720] /P 3 0 R >>".into(),
+        format!(
+            r#"<< /Type /Annot /Subtype /Widget /FT /Tx /T (Total) /V (0) /RV ({rv}) /Rect [50 660 250 680] /P 3 0 R /AA << /C << /S /JavaScript /JS (AFSimple_Calculate\("SUM", ["A"]\);) >> >> >>"#
+        ),
+    ];
+    let mut doc = document(&objs);
+    let total_obj = field(&fields(&doc), "Total").obj;
+    assert!(doc.get(total_obj).as_dict().unwrap().contains(b"RV"));
+
+    set_value(&mut doc, "A", &FieldValue::Text("50".into())).unwrap();
+
+    let all = fields(&doc);
+    assert_eq!(field(&all, "Total").value, ["50"]);
+    assert!(!doc.get(total_obj).as_dict().unwrap().contains(b"RV"), "recalculation must clear stale /RV");
+
+    let reopened = reopen(&doc);
+    let reopened_fields = fields(&reopened);
+    let total = field(&reopened_fields, "Total");
+    assert_eq!(total.value, ["50"]);
+    assert!(!reopened.get(total.obj).as_dict().unwrap().contains(b"RV"), "removed /RV must not return after save");
+}
+
+/// Direct `recalculate` removes stale `/RV` on a calculated field whose value changes, while
+/// leaving `/RV` intact on an unchanged calculated field and an untouched non-calculated field.
+#[test]
+fn recalculate_removes_stale_rich_text_only_on_changed_calculated_fields() {
+    let rv = |text: &str| format!(r#"<?xml version="1.0"?><body xmlns="http://www.w3.org/1999/xhtml"><p>{text}</p></body>"#);
+    let sum_a = r#"/AA << /C << /S /JavaScript /JS (AFSimple_Calculate\("SUM", ["A"]\);) >> >>"#;
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [5 0 R 6 0 R 7 0 R 8 0 R] >>".into(),
+        "<< /Fields [5 0 R 6 0 R 7 0 R 8 0 R] /DA (/Helv 0 Tf 0 g) /CO [6 0 R 7 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (A) /V (50) /Rect [50 700 250 720] /P 3 0 R >>".into(),
+        format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (Total) /V (0) /RV ({}) /Rect [50 660 250 680] /P 3 0 R {sum_a} >>", rv("0")),
+        format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (Steady) /V (50) /RV ({}) /Rect [50 620 250 640] /P 3 0 R {sum_a} >>", rv("50")),
+        format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (Note) /V (keep) /RV ({}) /Rect [50 580 250 600] /P 3 0 R >>", rv("keep")),
+    ];
+    let mut doc = document(&objs);
+
+    assert_eq!(recalculate(&mut doc).unwrap(), 1);
+
+    let all = fields(&doc);
+    let total = field(&all, "Total");
+    let steady = field(&all, "Steady");
+    let note = field(&all, "Note");
+    assert_eq!(total.value, ["50"]);
+    assert!(!doc.get(total.obj).as_dict().unwrap().contains(b"RV"), "changed calculated field drops stale /RV");
+    assert_eq!(steady.value, ["50"]);
+    assert!(doc.get(steady.obj).as_dict().unwrap().contains(b"RV"), "unchanged calculated field keeps /RV");
+    assert_eq!(note.value, ["keep"]);
+    assert!(doc.get(note.obj).as_dict().unwrap().contains(b"RV"), "non-calculated field keeps /RV");
+}
