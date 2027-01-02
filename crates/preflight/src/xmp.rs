@@ -263,8 +263,7 @@ fn pdf_tz(rest: &str) -> Option<String> {
 
 /// A PDF date (`D:YYYYMMDDHHmmSSOHH'mm'`) as an XMP (ISO 8601) date.
 pub fn iso_date(pdf: &str) -> Option<String> {
-    let d = pdf.trim();
-    let d = d.strip_prefix("D:").unwrap_or(d);
+    let d = pdf.trim().trim_start_matches("D:");
     let digit_end = d.bytes().take_while(u8::is_ascii_digit).count();
     let (digits, rest) = d.split_at_checked(digit_end)?;
     if !matches!(digits.len(), 4 | 6 | 8 | 10 | 12 | 14) {
@@ -350,6 +349,7 @@ mod tests {
         assert_eq!(iso_date("D:20240105093000+01'00'").as_deref(), Some("2024-01-05T09:30:00+01:00"));
         assert_eq!(iso_date("D:20240105").as_deref(), Some("2024-01-05T00:00:00Z"));
         assert_eq!(iso_date("D:20240105120000Z").as_deref(), Some("2024-01-05T12:00:00Z"));
+        assert_eq!(iso_date("D:D:20240105120000Z").as_deref(), Some("2024-01-05T12:00:00Z"));
         assert_eq!(iso_date("junk"), None);
     }
 
