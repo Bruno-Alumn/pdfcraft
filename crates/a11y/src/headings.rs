@@ -75,14 +75,32 @@ fn is_unspaced(c: char) -> bool {
     )
 }
 
+fn is_variation_selector(c: char) -> bool {
+    matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+/// Punctuation outside the CJK blocks that Chinese headings use without spaces (`“ ” ‘ ’`, `——`,
+/// `……`, `·`). Also used in Latin text, so a wrap space is omitted only next to an unspaced CJK
+/// character.
+fn is_cjk_shared_punct(c: char) -> bool {
+    matches!(c, '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}' | '\u{2014}' | '\u{2026}' | '\u{00B7}')
+}
+
 /// Whether joining `before` and `after` across a line wrap needs a word space: yes unless either
-/// side is empty, whitespace already sits at the boundary, or both boundary characters belong to
-/// an unspaced Chinese or Japanese script.
+/// side is empty, whitespace already sits at the boundary, or the boundary connects unspaced
+/// Chinese or Japanese characters (including shared Chinese punctuation next to one).
 pub fn join_needs_space(before: &str, after: &str) -> bool {
-    let (Some(end), Some(start)) = (before.chars().next_back(), after.chars().next()) else {
+    let (Some(raw_end), Some(start)) = (before.chars().next_back(), after.chars().next()) else {
         return false;
     };
-    !end.is_whitespace() && !start.is_whitespace() && !(is_unspaced(end) && is_unspaced(start))
+    let end = before.chars().rev().find(|&c| !is_variation_selector(c)).unwrap_or(raw_end);
+    if raw_end.is_whitespace() || end.is_whitespace() || start.is_whitespace() {
+        return false;
+    }
+    let unspaced = (is_unspaced(end) && is_unspaced(start))
+        || (is_unspaced(end) && is_cjk_shared_punct(start))
+        || (is_cjk_shared_punct(end) && is_unspaced(start));
+    !unspaced
 }
 
 /// The headings, in document order. Headings without text or a page are left out.
@@ -612,6 +630,17 @@ mod tests {
         assert!(join_needs_space("２０２６", "２０２７"));
         assert!(!join_needs_space("第一章：", "引言"));
         assert!(!join_needs_space("ｶﾀ", "ｶﾅ"));
+        // Shared Chinese punctuation outside the CJK blocks omits space only next to CJK.
+        assert!(!join_needs_space("关于", "\u{201C}双碳\u{201D}目标"));
+        assert!(!join_needs_space("主标题\u{2014}\u{2014}", "副标题"));
+        assert!(!join_needs_space("要点\u{2026}\u{2026}", "说明"));
+        assert!(!join_needs_space("张三\u{00B7}", "李四"));
+        assert!(join_needs_space("About", "\u{201C}Carbon\u{201D}"));
+        assert!(join_needs_space("Heading\u{2014}", "Subtitle"));
+        // Trailing variation selectors on Han characters do not hide the base character.
+        assert!(!join_needs_space("葛\u{E0100}", "飾"));
+        assert!(!join_needs_space("葛\u{FE00}", "飾"));
+        assert!(join_needs_space("葛\u{E0100}", "PDF"));
     }
 
     #[test]
