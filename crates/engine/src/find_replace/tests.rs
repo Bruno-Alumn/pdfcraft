@@ -17,7 +17,7 @@ fn pdf(content: &str) -> Vec<u8> {
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>".into(),
         "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+NoSuchFace /FirstChar 97 /LastChar 99 /Widths [500 520 0] /Encoding /WinAnsiEncoding >>"
             .into(),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [1 /fi] >> >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [1 /fi 2 /ffi] >> >>".into(),
     ];
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
@@ -85,6 +85,15 @@ fn a_match_inside_a_ligature_is_refused_and_loses_no_letter() {
     }
     assert_eq!(replace_all(&mut s, id, &query("file", "book")).replaced, 1, "the whole ligature is replaced");
     assert_eq!(texts(&s, id, 0), ["A book"]);
+
+    // With the find bar's matches passed in, two `"f"` hits inside one `"ffi"` glyph fold into the
+    // single refused match instead of reporting the duplicate hit as `NotEditable`.
+    let (s2, id2) = open(pdf("BT /F4 14 Tf 72 700 Td (o\\002ce) Tj ET"));
+    let q = query("f", "X");
+    let found_hits = found(&page_text(&s2, id2, 0), &q);
+    assert_eq!(found_hits[&0].len(), 2, "find bar reports both letters in ffi");
+    let plan = s2.get(id2).unwrap().plan_replace(&[0], &q, Which::All, Some(&found_hits)).unwrap();
+    assert_eq!((plan.replaced, plan.skipped), (0, BTreeMap::from([(Skip::Refused, 1)])));
 }
 
 #[test]

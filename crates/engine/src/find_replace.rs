@@ -190,21 +190,24 @@ impl Document {
                     continue;
                 }
             };
-            let matches: Vec<Vec<Range<usize>>> = blocks.iter().map(|b| find(&b.editor_text, query, usize::MAX)).collect();
+            let matches: Vec<Vec<pdfcraft_render::text::TextMatch>> = blocks.iter().map(|b| find(&b.editor_text, query, usize::MAX)).collect();
             // Paragraph `k`'s matches to replace now.
-            let mut chosen: BTreeMap<usize, Vec<Range<usize>>> = BTreeMap::new();
+            let mut chosen: BTreeMap<usize, Vec<pdfcraft_render::text::TextMatch>> = BTreeMap::new();
             match which {
                 Which::All => {
                     let held = matches.iter().fold(0usize, |a, m| a.saturating_add(m.len()));
                     let spanning = spanning(&blocks, query);
                     out.skip(Skip::SpansParagraphs, spanning);
                     if let Some(f) = found.and_then(|f| f.get(&page)) {
+                        // The find bar keeps overlapping matches that share a ligature glyph; fold
+                        // them the same way `find_matches_in_text` does before counting leftovers.
+                        let distinct = distinct_found_hits(f);
                         // The matches no paragraph holds, and of those, the ones that run from one paragraph into
                         // another on the page although the paragraphs' order doesn't join them (`spanning` has the
                         // ones it does, and they cross too).
-                        let left = f.len().saturating_sub(held.saturating_add(spanning));
+                        let left = distinct.len().saturating_sub(held.saturating_add(spanning));
                         let holds = paragraph_box(self, page);
-                        let crossing = f.iter().flatten().filter(|[start, end]| crosses(&blocks, &holds, *start, *end)).count();
+                        let crossing = distinct.iter().flatten().filter(|[start, end]| crosses(&blocks, &holds, *start, *end)).count();
                         let across = crossing.saturating_sub(spanning).min(left);
                         out.skip(Skip::SpansParagraphs, across);
                         out.skip(Skip::NotEditable, left - across);
@@ -222,9 +225,9 @@ impl Document {
             // checked, not assumed: once a paragraph on this page is rewritten, the page is read
             // again and a paragraph that is no longer what the match was found in is refused.
             let mut rewrote = false;
-            for (k, ranges) in chosen.into_iter().rev() {
+            for (k, hits) in chosen.into_iter().rev() {
                 let Some(block) = blocks.get(k) else { continue };
-                let count = ranges.len();
+                let count = hits.len();
                 if rewrote {
                     let same = pdfcraft_edit::text_blocks(&work, page)
                         .ok()
@@ -238,7 +241,7 @@ impl Document {
                     out.skip(Skip::ScannedText, count);
                     continue;
                 }
-                let ranges = whole_matches(&mut out, page, &block.editor_text, query, ranges);
+                let ranges = whole_matches(&mut out, page, hits);
                 let count = ranges.len();
                 let Some((text, sources)) = block.replaced(&ranges, &query.with) else {
                     out.skip(Skip::Refused, count);
@@ -277,20 +280,41 @@ impl Document {
     }
 }
 
-fn find(text: &str, query: &Replace, limit: usize) -> Vec<Range<usize>> {
-    pdfcraft_render::text::find_in_text(text, &query.find, query.case_sensitive, query.whole_words, limit)
+fn find(text: &str, query: &Replace, limit: usize) -> Vec<pdfcraft_render::text::TextMatch> {
+    pdfcraft_render::text::find_matches_in_text(text, &query.find, query.case_sensitive, query.whole_words, limit)
 }
 
-/// Those of `ranges` (matches in `text`) that take whole characters. One that takes only some
-/// letters of a ligature is counted as refused: replacing the character would lose the others.
-fn whole_matches(out: &mut Replacement, page: usize, text: &str, query: &Replace, mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
-    let found = pdfcraft_render::text::find_matches_in_text(text, &query.find, query.case_sensitive, query.whole_words, usize::MAX);
-    let cut: std::collections::BTreeSet<usize> = found.into_iter().filter(|m| !m.whole).map(|m| m.bytes.start).collect();
-    let all = ranges.len();
-    ranges.retain(|r| !cut.contains(&r.start));
-    let left = all - ranges.len();
-    if left > 0 {
-        refused(out, left, page, "the match is only part of a joined character such as \u{FB01}".into());
+/// Folds consecutive find-bar hits whose start glyph is the previous kept hit's end glyph (e.g.
+/// two matches of `"f"` inside one `"ffi"` ligature glyph), matching `find_matches_in_text`.
+fn distinct_found_hits(hits: &[Option<[[f32; 2]; 2]>]) -> Vec<Option<[[f32; 2]; 2]>> {
+    let mut kept_end: Option<[f32; 2]> = None;
+    let mut out = Vec::with_capacity(hits.len());
+    for &entry in hits {
+        if let (Some(prev_end), Some([start, _])) = (kept_end, entry)
+            && start == prev_end
+        {
+            continue;
+        }
+        kept_end = entry.map(|[_, end]| end);
+        out.push(entry);
+    }
+    out
+}
+
+/// Those of `hits` that take whole characters. One that takes only some letters of a ligature is
+/// counted as refused: replacing the character would lose the others.
+fn whole_matches(out: &mut Replacement, page: usize, hits: Vec<pdfcraft_render::text::TextMatch>) -> Vec<Range<usize>> {
+    let mut ranges = Vec::with_capacity(hits.len());
+    let mut cut = 0usize;
+    for hit in hits {
+        if hit.whole {
+            ranges.push(hit.bytes);
+        } else {
+            cut += 1;
+        }
+    }
+    if cut > 0 {
+        refused(out, cut, page, "the match is only part of a joined character such as \u{FB01}".into());
     }
     ranges
 }
@@ -316,7 +340,7 @@ fn spanning(blocks: &[pdfcraft_edit::TextBlock], query: &Replace) -> usize {
     }
     // Which paragraph a byte of `joined` is in (a separator counts with the paragraph after it).
     let paragraph = |byte: usize| ends.partition_point(|end| *end <= byte);
-    find(&joined, query, usize::MAX).into_iter().filter(|r| paragraph(r.start) != paragraph(r.end.saturating_sub(1))).count()
+    find(&joined, query, usize::MAX).into_iter().filter(|m| paragraph(m.bytes.start) != paragraph(m.bytes.end.saturating_sub(1))).count()
 }
 
 /// Whether a paragraph's box on `page`, in view space and a little larger so a glyph's centre on its edge is inside,
@@ -346,10 +370,10 @@ fn at(
     cos: &pdfcraft_cos::Document,
     page: usize,
     blocks: &[pdfcraft_edit::TextBlock],
-    matches: &[Vec<Range<usize>>],
+    matches: &[Vec<pdfcraft_render::text::TextMatch>],
     start: [f32; 2],
     end: [f32; 2],
-) -> Result<(usize, Range<usize>), Skip> {
+) -> Result<(usize, pdfcraft_render::text::TextMatch), Skip> {
     let info = doc.info.pages.get(page).ok_or(Skip::NotEditable)?;
     let view = |x: f64, y: f64| info.user_to_view(x as f32, y as f32);
     let holds = paragraph_box(doc, page);
@@ -366,17 +390,17 @@ fn at(
         Some(view(x, (line.rect[1] + line.rect[3]) / 2.0))
     };
     let distance = |p: [f32; 2]| (p[0] - start[0]).hypot(p[1] - start[1]);
-    let mut best: Option<(f32, usize, Range<usize>)> = None;
+    let mut best: Option<(f32, usize, pdfcraft_render::text::TextMatch)> = None;
     for (k, b) in blocks.iter().enumerate().filter(|(_, b)| holds(b, start)) {
-        for r in matches.get(k).into_iter().flatten() {
-            let d = place(b, r).map_or(f32::MAX, distance);
+        for m in matches.get(k).into_iter().flatten() {
+            let d = place(b, &m.bytes).map_or(f32::MAX, distance);
             if best.as_ref().is_none_or(|(e, ..)| d < *e) {
-                best = Some((d, k, r.clone()));
+                best = Some((d, k, m.clone()));
             }
         }
     }
     match best {
-        Some((_, k, r)) if blocks.get(k).is_some_and(|b| holds(b, end)) => Ok((k, r)),
+        Some((_, k, m)) if blocks.get(k).is_some_and(|b| holds(b, end)) => Ok((k, m)),
         Some(_) => Err(Skip::SpansParagraphs),
         None if blocks.iter().any(|b| holds(b, start)) && blocks.iter().any(|b| holds(b, end) && !holds(b, start)) => Err(Skip::SpansParagraphs),
         None => Err(Skip::NotEditable),
