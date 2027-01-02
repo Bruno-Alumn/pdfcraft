@@ -5718,7 +5718,7 @@ fn a_jump_in_an_event_brings_no_page_left_behind() {
     let b: Vec<String> = vec![
         "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R 8 0 R] >> >>".into(), // 1
         "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200] >>".into(), // 2
-        "<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Annots [7 0 R] /AA << /O << /S /GoTo /D [4 0 R /Fit] >> >> >>".into(), // 3
+        "<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Annots [7 0 R] /AA << /O << /S /GoTo /D [4 0 R /FitH 9 0 R] >> >> >>".into(), // 3
         "<< /Type /Page /Parent 2 0 R /Contents 6 0 R /Annots [8 0 R] >>".into(),         // 4
         raw("0 0 m"),                                                                     // 5
         raw("0 0 m"),                                                                     // 6
@@ -5727,6 +5727,7 @@ fn a_jump_in_an_event_brings_no_page_left_behind() {
          /AA << /D << /S /GoTo /D [4 0 R /XYZ 0 100 0] >> >> >>"
             .into(), // 7
         "<< /Type /Annot /Subtype /Widget /FT /Tx /T (salary) /V (90000) /P 4 0 R /Rect [0 0 50 20] >>".into(), // 8
+        "420".into(),                                                                     // 9: indirect /FitH operand
     ];
     let src = open(build(&b, "/Root 1 0 R"));
     // The pages the jumps lead to: the page's own, the one after the link and the button's.
@@ -5745,6 +5746,14 @@ fn a_jump_in_an_event_brings_no_page_left_behind() {
     assert_eq!(targets(&part), [None; 3]);
     let both = full_roundtrip(&extract_pages(&src, &[0, 1]).unwrap());
     assert_eq!(targets(&both), [Some(pages(&both).unwrap()[1].obj); 3], "the jumps lead to the copied page");
+    // The indirect position operand in `/D [4 0 R /FitH 9 0 R]` was copied into `both` too.
+    let aa_dest = page_dict(&both, 0)
+        .get(b"AA")
+        .and_then(|o| both.resolve(o).as_dict().and_then(|d| d.get(b"O")).cloned())
+        .and_then(|o| both.resolve(&o).as_dict().and_then(|d| d.get(b"D")).cloned())
+        .and_then(|o| both.resolve(&o).as_array().and_then(|a| a.get(2)).cloned())
+        .and_then(|o| both.resolve(&o).as_int());
+    assert_eq!(aa_dest, Some(420), "indirect destination operand copied into destination");
 }
 
 /// The titles of a bookmark's children, each with its own children's titles.

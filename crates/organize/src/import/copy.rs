@@ -150,7 +150,9 @@ impl<'a> Copier<'a> {
     /// A jump to a page, wherever it is (a widget's or a page's `/AA`, a `/Next`), leads to the copy
     /// of that page. Null when the page was left behind, as with a link to it.
     fn copy_jump(&mut self, dst: &mut Document, action: &Dict) -> Result<Object, OrganizeError> {
-        let Some(dest) = action.get(b"D").and_then(|d| self.map_dest(d)) else { return Ok(Object::Null) };
+        let Some(dest) = action.get(b"D").map(|d| self.copy_mapped_dest(dst, d)).transpose()?.flatten() else {
+            return Ok(Object::Null);
+        };
         let mut rest = action.clone();
         rest.remove(b"D");
         // The same place as a structure element, which would bring the structure tree along.
@@ -158,6 +160,20 @@ impl<'a> Copier<'a> {
         let mut jump = self.copy_dict(dst, &rest, None)?;
         jump.set(b"D".to_vec(), dest);
         Ok(Object::Dict(jump))
+    }
+
+    /// Map a destination to `dst`, copying any indirect operands after the remapped page reference.
+    fn copy_mapped_dest(&mut self, dst: &mut Document, dest: &Object) -> Result<Option<Object>, OrganizeError> {
+        let Some(mapped) = self.map_dest(dest) else { return Ok(None) };
+        match mapped {
+            Object::Array(mut a) => {
+                for item in a.iter_mut().skip(1) {
+                    *item = self.copy_value(dst, item, None)?;
+                }
+                Ok(Some(Object::Array(a)))
+            }
+            other => Ok(Some(other)),
+        }
     }
 
     fn copy_dict(&mut self, dst: &mut Document, d: &Dict, this: Option<ObjRef>) -> Result<Dict, OrganizeError> {
@@ -282,7 +298,7 @@ impl<'a> Copier<'a> {
             }
             if let Some(dest) = d.get(b"Dest").cloned() {
                 let resolved = self.src.resolve(&dest);
-                match self.map_dest(&resolved) {
+                match self.copy_mapped_dest(dst, &resolved)? {
                     Some(nd) => d.set(b"Dest".to_vec(), nd),
                     None => {
                         d.remove(b"Dest");
@@ -294,7 +310,7 @@ impl<'a> Copier<'a> {
                 if let Some(ad) = action.as_dict() {
                     if ad.name(b"S") == Some(b"GoTo") {
                         let target = ad.get(b"D").map(|x| self.src.resolve(x));
-                        match target.and_then(|t| self.map_dest(&t)) {
+                        match target.map(|t| self.copy_mapped_dest(dst, &t)).transpose()?.flatten() {
                             Some(nd) => {
                                 let mut na = Dict::new();
                                 na.set(b"S".to_vec(), Object::name("GoTo"));
