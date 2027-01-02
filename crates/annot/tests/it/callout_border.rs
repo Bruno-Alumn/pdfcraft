@@ -283,6 +283,7 @@ fn large_callout_border_widening_relays_out_leader_and_shrinking_clamps_per_axis
     let d = first_annot(&doc);
     let (rect, rd, tb) = text_box_from_dict(&doc, &d);
     assert!(rd.iter().all(|v| *v >= 0.0), "/RD non-negative: {rd:?}");
+    assert_box_near(tb, [187.0, 669.0, 293.0, 713.0], "widening from 1 to 14 grows text box by 13 per side");
     assert_rect_contains(rect, tb, "/Rect holds grown text box");
     let cl = nums(&doc, &d, b"CL").expect("/CL");
     assert_eq!(cl.len(), 6);
@@ -306,10 +307,13 @@ fn large_callout_border_widening_relays_out_leader_and_shrinking_clamps_per_axis
     )
     .expect("adds thick short callout");
     set_style(&mut doc_short, 0, 0, StyleChange::new(None, None, Some(1.0), None), &meta("cl-2")).expect("thins to 1 pt");
-    let (_, rd_thin, tb_thin) = text_box_from_dict(&doc_short, &first_annot(&doc_short));
+    let d_thin = first_annot(&doc_short);
+    let (_, rd_thin, tb_thin) = text_box_from_dict(&doc_short, &d_thin);
     assert!(rd_thin.iter().all(|v| *v >= 0.0), "/RD non-negative: {rd_thin:?}");
     assert!((tb_thin[2] - tb_thin[0] - 58.0).abs() < 1e-6, "x axis shrinks by 11 per side: {tb_thin:?}");
-    assert!((tb_thin[3] - tb_thin[1] - 1.0).abs() < 1e-6, "y axis clamps cleanly to 1 pt: {tb_thin:?}");
+    assert!((tb_thin[3] - tb_thin[1] - 16.0).abs() < 1e-6, "y axis keeps room for 10 pt text at 3 pt padding: {tb_thin:?}");
+    let stream_thin = normal_appearance(&doc_short, &d_thin);
+    assert!(stream_thin.contains("(Check this)") && !tm_baselines(&stream_thin).is_empty(), "thinning still draws the callout text: {stream_thin}");
     set_style(&mut doc_short, 0, 0, StyleChange::new(None, None, Some(12.0), None), &meta("cl-3")).expect("widens back to 12 pt");
     let (_, _, tb_back) = text_box_from_dict(&doc_short, &first_annot(&doc_short));
     assert!((tb_back[2] - tb_back[0] - 80.0).abs() < 1e-6, "x width returns to 80 without ratcheting: {tb_back:?}");

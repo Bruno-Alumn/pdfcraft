@@ -1465,8 +1465,15 @@ fn callout_for_width(doc: &Document, d: &Dict, old_w: f64, new_w: f64) -> Option
     let (&end, mid) = rest.split_last()?;
     let knee = mid.first().copied();
     let old_tb = callout_box_for_restyle(doc, d)?;
-    let sx = by.max(-((old_tb[2] - old_tb[0] - 1.0) / 2.0));
-    let sy = by.max(-((old_tb[3] - old_tb[1] - 1.0) / 2.0));
+    let font_size = crate::text_style::text_style(d, None).size;
+    let new_pad = 2.0 + new_w.max(0.0);
+    let (old_dx, old_dy) = (old_tb[2] - old_tb[0], old_tb[3] - old_tb[1]);
+    // Thinning keeps enough room on each axis for text at the new padding (`2 + new_w`), without
+    // growing a box that was already smaller than that.
+    let min_dx = (2.0 * new_pad + 1.0).max(1.0).min(old_dx);
+    let min_dy = (2.0 * new_pad + font_size).max(1.0).min(old_dy);
+    let sx = if by < 0.0 { by.max(-((old_dx - min_dx) / 2.0)) } else { by };
+    let sy = if by < 0.0 { by.max(-((old_dy - min_dy) / 2.0)) } else { by };
     let tb = [old_tb[0] - sx, old_tb[1] - sy, old_tb[2] + sx, old_tb[3] + sy];
     if !finite(&tb) || tb[2] - tb[0] < 1.0 - 1e-6 || tb[3] - tb[1] < 1.0 - 1e-6 {
         return None;
